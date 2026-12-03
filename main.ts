@@ -15,11 +15,12 @@
 //
 // 2. Row-exact simulated annealing for the sparse large tiers, where line
 //    propagation forces almost nothing. Each row is placed so it satisfies
-//    its clue exactly; a move shifts one block one cell left or right (the
-//    row stays exact, two columns change). The cost is the columns' total
-//    run-length mismatch against their clues, recomputed only for the two
-//    touched columns. A geometric cooling schedule over a fixed step budget
-//    drives the cost down; cost zero is a grid satisfying every clue.
+//    its clue exactly; a move shifts or repositions one block inside its
+//    row (the row stays exact, a few columns change). The cost is the
+//    columns' total run-length mismatch against their clues, recomputed
+//    only for the touched columns. A geometric cooling schedule over a
+//    fixed step budget drives the cost down; cost zero is a grid
+//    satisfying every clue.
 //
 // Instances are read from MAKEFUN_INPUT_DIR (default /input), answers written
 // to MAKEFUN_OUTPUT_DIR (default /output) as <id>/solution.txt.
@@ -435,30 +436,52 @@ function anneal(p: Puzzle, steps: number, seed: number): { grid: Uint8Array; cos
     if (rowBlocks.length === 0) continue;
     const bi = rng.int(rowBlocks.length);
     const [start, len] = rowBlocks[bi]!;
-    const dir = rng.next() < 0.5 ? -1 : 1;
-    const off = dir === 1 ? start : start + len - 1;
-    const on = dir === 1 ? start + len : start - 1;
-    if (on < 0 || on >= w || grid[y * w + on]) continue;
-    const beyond = on + dir;
-    if (beyond >= 0 && beyond < w && grid[y * w + beyond]) continue;
-    const old = colPen[off]! + colPen[on]!;
-    grid[y * w + off] = 0;
-    grid[y * w + on] = 1;
-    const newOff = colPenalty(off);
-    const newOn = colPenalty(on);
-    const delta = newOff + newOn - old;
+    // Move mix: mostly one-cell shifts, sometimes a longer jump, sometimes
+    // a fresh placement of the block inside the span its neighbours allow.
+    // Every move keeps the row clue exact.
+    const kind = rng.next();
+    let newStart: number;
+    if (kind < 0.75) {
+      newStart = start + (rng.next() < 0.5 ? -1 : 1);
+    } else if (kind < 0.9) {
+      newStart = start + (rng.next() < 0.5 ? -1 : 1) * (2 + rng.int(3));
+    } else {
+      const lo = bi === 0 ? 0 : rowBlocks[bi - 1]![0] + rowBlocks[bi - 1]![1] + 1;
+      const hi = (bi === rowBlocks.length - 1 ? w : rowBlocks[bi + 1]![0] - 1) - len;
+      if (hi <= lo) continue;
+      newStart = lo + rng.int(hi - lo + 1);
+    }
+    if (newStart === start || newStart < 0 || newStart + len > w) continue;
+    if (bi > 0 && newStart < rowBlocks[bi - 1]![0] + rowBlocks[bi - 1]![1] + 1) continue;
+    if (bi < rowBlocks.length - 1 && newStart + len > rowBlocks[bi + 1]![0] - 1) continue;
+    const changed: number[] = [];
+    for (let x = Math.min(start, newStart); x < Math.max(start + len, newStart + len); x++) {
+      const was = x >= start && x < start + len;
+      const is = x >= newStart && x < newStart + len;
+      if (was !== is) changed.push(x);
+    }
+    let oldSum = 0;
+    for (const x of changed) oldSum += colPen[x]!;
+    for (const x of changed) grid[y * w + x] ^= 1;
+    let newSum = 0;
+    const newPens = changed.map((x) => {
+      const v = colPenalty(x);
+      newSum += v;
+      return v;
+    });
+    const delta = newSum - oldSum;
     if (delta <= 0 || rng.next() < Math.exp(-delta / temp)) {
-      colPen[off] = newOff;
-      colPen[on] = newOn;
+      changed.forEach((x, i) => {
+        colPen[x] = newPens[i]!;
+      });
       cost += delta;
-      rowBlocks[bi] = [start + dir, len];
+      rowBlocks[bi] = [newStart, len];
       if (cost < best) {
         best = cost;
         bestGrid = grid.slice();
       }
     } else {
-      grid[y * w + off] = 1;
-      grid[y * w + on] = 0;
+      for (const x of changed) grid[y * w + x] ^= 1;
     }
   }
   return { grid: bestGrid, cost: best };
@@ -478,14 +501,17 @@ function gridText(p: Puzzle, filled: (cell: number) => boolean): string {
 function solveAll(puzzles: Puzzle[]): string[] {
   const answers: (string | null)[] = puzzles.map(() => null);
   const unsolved: number[] = [];
-  // Pass 1: exact search where propagation leaves a tractable unknown count.
+  // Pass 1: exact search on every puzzle. Propagation alone leaves the
+  // dense tiers nearly finished; the sparse tiers still get a bounded
+  // search, which sometimes collapses a medium puzzle outright.
   puzzles.forEach((p, i) => {
     const solver = new ExactSolver(p);
     const ok = solver.propagate(solver.lines.map((_, li) => li));
     const unknown = ok ? solver.unknownCount() : Infinity;
-    // Work budget (thousands of DP cells): generous for small unknown
-    // counts, which finish far inside it; skipped for the sparse tiers.
-    const budget = unknown <= 40 ? 60000 : unknown <= 160 ? 120000 : unknown <= 420 ? 90000 : 0;
+    // Work budget (thousands of DP cells), by unknown count after
+    // propagation. Small counts finish far inside their budget.
+    const budget =
+      unknown <= 160 ? 120000 : unknown <= 420 ? 90000 : 120000;
     if (ok && budget > 0 && solver.search(solver.work + budget)) {
       answers[i] = gridText(p, (cell) => solver.grid[cell] === FILLED);
     } else {
@@ -494,15 +520,13 @@ function solveAll(puzzles: Puzzle[]): string[] {
       answers[i] = gridText(p, (cell) => solver.grid[cell] === FILLED);
     }
   });
-  // Pass 2: anneal the rest, splitting a fixed step budget by area so the
+  // Pass 2: anneal the rest, splitting a fixed step budget evenly so the
   // whole set stays well inside the wall budget on one core.
   if (unsolved.length > 0) {
-    const totalSteps = 14000000;
-    const areas = unsolved.map((i) => puzzles[i]!.w * puzzles[i]!.h);
-    const areaSum = areas.reduce((a, b) => a + b, 0);
-    unsolved.forEach((i, k) => {
+    const totalSteps = 20000000;
+    unsolved.forEach((i) => {
       const p = puzzles[i]!;
-      const steps = Math.max(400000, Math.floor((totalSteps * areas[k]!) / areaSum));
+      const steps = Math.max(400000, Math.floor(totalSteps / unsolved.length));
       const { grid } = anneal(p, steps, hashPuzzle(p));
       answers[i] = gridText(p, (cell) => grid[cell] === 1);
     });
