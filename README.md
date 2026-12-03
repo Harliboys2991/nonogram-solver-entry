@@ -36,7 +36,7 @@ clock, so two runs on the same set write the same bytes.
 
 Local run on the kit's practice set: **500,000** points (the house
 baseline line-guess 1.0.0 scores 200,000), five puzzles solved exactly,
-in about 21 seconds. Run it with:
+in about 16 seconds. Run it with:
 
 ```
 MAKEFUN_INPUT_DIR=practice/input MAKEFUN_OUTPUT_DIR=out node main.ts

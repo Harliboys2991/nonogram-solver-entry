@@ -523,7 +523,7 @@ function solveAll(puzzles: Puzzle[]): string[] {
   // Pass 2: anneal the rest, splitting a fixed step budget evenly so the
   // whole set stays well inside the wall budget on one core.
   if (unsolved.length > 0) {
-    const totalSteps = 20000000;
+    const totalSteps = 12000000;
     unsolved.forEach((i) => {
       const p = puzzles[i]!;
       const steps = Math.max(400000, Math.floor(totalSteps / unsolved.length));
